@@ -174,7 +174,7 @@ class CATH_ext_loader(DatasetLoader):
         pdb_fns = glob(pdb_fn.format(name))
         pdb = md.load(pdb_fns[0])
         aa_traj = pdb.atom_slice(
-            [a.index for a in pdb.topology.atoms if a.residue.is_protein]
+            [a.index for a in pdb.topology.atoms if a.residue.is_protein or 'FA' in str(a.residue) or 'IS' in str(a.residue) or 'HS' in str(a.residue) or 'RP' in str(a.residue) or 'HI' in str(a.residue)]
         )
         top_dataframe = aa_traj.topology.to_dataframe()[0]
         return aa_traj, top_dataframe

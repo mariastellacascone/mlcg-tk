@@ -1,7 +1,10 @@
+import os
 import os.path as osp
 import sys
 
+import gc  # MC: force garbage collection between batches
 from mlcg_tk.input_generator.raw_dataset import SampleCollection, RawDataset
+from mlcg_tk.input_generator.utils import get_output_tag
 from mlcg_tk.input_generator.embedding_maps import (
     CGEmbeddingMap,
 )
@@ -96,6 +99,16 @@ def process_raw_dataset(
                          collection_cls=collection_cls
                     )
     for samples in tqdm(dataset, f"Processing CG data for {dataset_name} dataset..."):
+        # MC: skip batches whose output already exists and is not truncated.
+        # A file with only the numpy header (<=128 bytes) is considered corrupted/incomplete.
+        output_file = os.path.join(
+            save_dir,
+            get_output_tag([samples.tag, samples.name], placement="before") + "cg_coords.npy"
+        )
+        if os.path.isfile(output_file) and os.path.getsize(output_file) > 128:
+            print(f"Skipping {samples.name} - output already exists ({output_file})")
+            continue
+
         samples.input_traj, samples.top_dataframe = sample_loader.get_traj_top(
             samples.mol_name, pdb_template_fn
         )
@@ -138,6 +151,8 @@ def process_raw_dataset(
         del samples.cg_forces
         del samples.cg_map
         del samples.force_map
+        del aa_coords, aa_forces, cg_coords, cg_forces  # MC: free batch data
+        gc.collect()  # MC: force garbage collection to prevent OOM
 
 
 def build_neighborlists(

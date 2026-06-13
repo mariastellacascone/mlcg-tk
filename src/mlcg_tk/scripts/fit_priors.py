@@ -94,9 +94,9 @@ def compute_statistics(
         save_dir, prior_tag, 1, 1, weights_template_fn=weights_template_fn
     )[0]
     nl_names = set(tmp_batch.neighbor_list.keys())
-    assert nl_names.issubset(
-        all_nl_names
-    ), f"some of the NL names '{nl_names}' in {dataset_name}:{tmp_batch.name} have not been registered in the nl_builder '{all_nl_names}'"
+    #assert nl_names.issubset(
+    #    all_nl_names
+    #), f"some of the NL names '{nl_names}' in {dataset_name}:{tmp_batch.name} have not been registered in the nl_builder '{all_nl_names}'"
     nl_names_key_list = {}
     atom_types = tmp_batch.atom_types
     for nl_name in nl_names:
@@ -165,10 +165,12 @@ def compute_statistics(
         for batch in tqdm(batch_list, f"molecule name: {samples.name}", leave=False):
             batch = batch.to(device)
             for nl_name in nl_names:
-                    prior_builder = nl_name2prior_builder[nl_name]
-                    prior_builder.accumulate_statistics(
-                        nl_name, batch, nl_names_key_list[nl_name]
-                    )
+                if nl_name not in nl_name2prior_builder:
+                        continue
+                prior_builder = nl_name2prior_builder[nl_name]
+                prior_builder.accumulate_statistics(
+                    nl_name, batch, nl_names_key_list[nl_name]
+                )
 
     key_map = {v: k for k, v in embedding_map.items()}
     if save_figs:

@@ -28,6 +28,9 @@ def package_training_data(
     single_protein: Optional[bool] = False,
     batch_size: int = 256,
     stride: int = 1,
+    load_stride: int = 1,
+    batch_start: int = 0,
+    batch_stride: int = 1,
     train_size: Union[float, int, None] = 0.8,
     train_mols: Optional[List[str]] = None,
     val_mols: Optional[List[str]] = None,
@@ -62,7 +65,26 @@ def package_training_data(
     batch_size : int
         Number of samples of dataset to include in each training batch
     stride : int
-        Integer by which to stride frames
+        Integer by which to stride frames. Recorded in the partition file and
+        applied by the dataloader at training time (the h5 still holds every
+        loaded frame).
+    load_stride : int
+        Integer by which to stride frames while loading them into the h5 file.
+        Unlike `stride`, this physically subsamples the frames written to the
+        h5, so the packaging memory peak is reduced by roughly this factor.
+        Keep at 1 to write every frame. Note: striding is applied per batch at
+        load time, so it composes with (does not replace) the partition `stride`
+        used at training - avoid setting both unless you really want to stride
+        twice.
+    batch_start : int
+    batch_stride : int
+        Select which batches are read, as `range(batch_start, mol_num_batches,
+        batch_stride)`. This shards the dataset by batch file: running
+        `batch_stride` jobs with `batch_start = 0, 1, ..., batch_stride-1` (each
+        writing to its own output dir) makes every job read a disjoint
+        ~1/`batch_stride` of the batches once, and together they cover them all.
+        Combine the shards afterwards with `build_master.py`. Independent of
+        `load_stride` (which subsamples frames within a batch).
     train_size : Union[float, int]
         Either the proportion (if float) or number of samples (if int) of molecules in training data
         If None, lists should be supplied for training and validation samples
@@ -101,20 +123,68 @@ def package_training_data(
                     mol_num_batches=mol_num_batches,
                 ):
                     continue
-                else:
-                    non_empty_names.append(samples.mol_name)
+
+                name = f"{samples.tag}{samples.name}"
 
                 if mol_num_batches > 1 and not keep_batches:
-                    (
-                        cg_coords,
-                        cg_delta_forces,
-                        cg_embeds,
-                    ) = samples.load_all_batches_training_inputs(
+                    # CHANGED: this used to load *all* batches of the molecule,
+                    # concatenate them, then write the whole array - hundreds of
+                    # GB for big molecules, which blows up the memory. Now the
+                    # batches are written one at a time into resizable h5
+                    # datasets, so the memory peak is a single batch regardless of
+                    # the molecule size or the number of shards. float32 casting
+                    # is unchanged, just done per batch instead of once at the end.
+                    hdf_group = None
+                    coords_ds = None
+                    forces_ds = None
+                    n_frames = 0
+                    for cg_coords, cg_delta_forces in samples.iter_batches_training_inputs(
                         training_data_dir=training_data_dir,
                         force_tag=force_tag,
                         mol_num_batches=mol_num_batches,
-                    )
+                        stride=load_stride,
+                        batch_start=batch_start,
+                        batch_stride=batch_stride,
+                    ):
+                        cg_coords = cg_coords.astype(np.float32)
+                        cg_delta_forces = cg_delta_forces.astype(np.float32)
+                        nb = cg_coords.shape[0]
+                        if hdf_group is None:
+                            # create the group + resizable datasets on the first
+                            # batch, taking the per-frame shape (n_atoms, 3) from it
+                            hdf_group = metaset.create_group(name)
+                            coords_ds = hdf_group.create_dataset(
+                                "cg_coords",
+                                shape=(0, *cg_coords.shape[1:]),
+                                maxshape=(None, *cg_coords.shape[1:]),
+                                dtype=np.float32,
+                                chunks=True,
+                            )
+                            forces_ds = hdf_group.create_dataset(
+                                "cg_delta_forces",
+                                shape=(0, *cg_delta_forces.shape[1:]),
+                                maxshape=(None, *cg_delta_forces.shape[1:]),
+                                dtype=np.float32,
+                                chunks=True,
+                            )
+                        # grow the datasets by nb rows and write this batch at the end
+                        coords_ds.resize(n_frames + nb, axis=0)
+                        coords_ds[n_frames : n_frames + nb] = cg_coords
+                        forces_ds.resize(n_frames + nb, axis=0)
+                        forces_ds[n_frames : n_frames + nb] = cg_delta_forces
+                        n_frames += nb
+
+                    # CHANGED: skip the molecule entirely if this shard had no
+                    # batches for it (otherwise we would leave an empty group and
+                    # list it in the partition). embeds are fetched on their own
+                    # since the incremental writer never loads the whole molecule.
+                    if hdf_group is None:
+                        continue
+                    hdf_group.attrs["cg_embeds"] = samples.load_embeds(training_data_dir)
+                    hdf_group.attrs["N_frames"] = n_frames
                 else:
+                    # single-batch / keep_batches path: one (small) array per
+                    # entry, so writing it in one go is fine (unchanged).
                     (
                         cg_coords,
                         cg_delta_forces,
@@ -122,17 +192,20 @@ def package_training_data(
                     ) = samples.load_training_inputs(
                         training_data_dir=training_data_dir,
                         force_tag=force_tag,
+                        stride=load_stride,
                     )
+                    hdf_group = metaset.create_group(name)
+                    hdf_group.create_dataset(
+                        "cg_coords", data=cg_coords.astype(np.float32)
+                    )
+                    hdf_group.create_dataset(
+                        "cg_delta_forces", data=cg_delta_forces.astype(np.float32)
+                    )
+                    hdf_group.attrs["cg_embeds"] = cg_embeds
+                    hdf_group.attrs["N_frames"] = cg_coords.shape[0]
 
-                name = f"{samples.tag}{samples.name}"
-                hdf_group = metaset.create_group(name)
-
-                hdf_group.create_dataset("cg_coords", data=cg_coords.astype(np.float32))
-                hdf_group.create_dataset(
-                    "cg_delta_forces", data=cg_delta_forces.astype(np.float32)
-                )
-                hdf_group.attrs["cg_embeds"] = cg_embeds
-                hdf_group.attrs["N_frames"] = cg_coords.shape[0]
+                # only now that the entry is actually written, record it for the partition
+                non_empty_names.append(samples.mol_name)
 
     if save_partition:
         # Create partition file

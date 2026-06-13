@@ -685,6 +685,12 @@ class SampleCollection:
             raise ValueError(
                 f"`n_mol_batch` should be a positive integer, not {mol_num_batches}"
             )
+        # In the multi-batch case some batches may be legitimately missing
+        # (e.g. discarded because they contained unphysical conformations).
+        # We therefore count how many complete batches (coords + delta forces)
+        # are available and only skip the whole molecule when NONE is present.
+        # The single-batch case keeps the original strict behaviour.
+        n_valid_batches = 0
         for bat_list in pos_names_lists:
             save_templ = os.path.join(
                 training_data_dir,
@@ -694,16 +700,31 @@ class SampleCollection:
                 training_data_dir,
                 get_output_tag(bat_list + [force_tag], placement="before"),
             )
-            if not os.path.isfile(f"{save_templ}cg_coords.npy"):
-                warnings.warn(
-                    f"Sample {self.name} has missing CG coords at {save_templ} - This entry will be skipped"
-                )
+            has_coords = os.path.isfile(f"{save_templ}cg_coords.npy")
+            has_forces = os.path.isfile(f"{save_templ_forces}delta_forces.npy")
+            if has_coords and has_forces:
+                n_valid_batches += 1
+                continue
+            # In the single-batch case a missing file means the whole entry
+            # has to be skipped, exactly as before.
+            if mol_num_batches == 1:
+                if not has_coords:
+                    warnings.warn(
+                        f"Sample {self.name} has missing CG coords at {save_templ} - This entry will be skipped"
+                    )
+                else:
+                    warnings.warn(
+                        f"Sample {self.name} has missing delta forces at {save_templ_forces}- This entry will be skipped"
+                    )
                 return False
-            elif not os.path.isfile(f"{save_templ_forces}delta_forces.npy"):
-                warnings.warn(
-                    f"Sample {self.name} has missing delta forces at {save_templ_forces}- This entry will be skipped"
-                )
-                return False
+        # Multi-batch: tolerate missing batches as long as at least one is
+        # available; the missing ones are skipped at load time in
+        # `iter_batches_training_inputs`.
+        if n_valid_batches == 0:
+            warnings.warn(
+                f"Sample {self.name} has no available batches in {training_data_dir} - This entry will be skipped"
+            )
+            return False
         return True
 
     def load_cg_output(self, save_dir: str, prior_tag: str = "") -> Tuple:
@@ -821,20 +842,36 @@ class SampleCollection:
         cg_forces = np.load(force_file_path)[::stride]
         return cg_coords, cg_forces, cg_embeds
 
-    def load_all_batches_training_inputs(
+    # ADDED: load just the per-molecule embedding vector. The incremental writer
+    # in `package_training_data` writes coords/forces batch by batch via
+    # `iter_batches_training_inputs`, so it never loads a whole molecule and needs
+    # a separate way to grab the embeddings.
+    def load_embeds(self, training_data_dir: str) -> np.ndarray:
+        mol_save_templ = os.path.join(
+            training_data_dir, get_output_tag([self.tag, self.name], placement="before")
+        )
+        return np.load(f"{mol_save_templ}cg_embeds.npy")
+
+    # ADDED: yield the batches of one molecule one at a time (already subsampled
+    # as [::stride]) instead of loading them all and concatenating. The caller
+    # appends each batch straight into a resizable h5 dataset, so the memory peak
+    # is a single batch rather than the whole (possibly hundreds of GB) molecule.
+    def iter_batches_training_inputs(
         self,
         training_data_dir: str,
         force_tag: str = "",
         mol_num_batches: int = 1,
         stride: int = 1,
+        batch_start: int = 0,
+        batch_stride: int = 1,
     ):
-        mol_save_templ = os.path.join(
-            training_data_dir, get_output_tag([self.tag, self.name], placement="before")
-        )
-        cg_embeds = np.load(f"{mol_save_templ}cg_embeds.npy")
-        cg_coords = []
-        cg_forces = []
-        for b in range(mol_num_batches):
+        # batch_start/batch_stride select WHICH batches this call reads: it walks
+        # batch indices [batch_start, batch_start+batch_stride, ...]. Running
+        # batch_stride jobs with batch_start = 0, 1, ..., batch_stride-1 lets each
+        # job read a disjoint ~1/batch_stride of the batch files (once), and
+        # together they cover every batch. (stride instead subsamples the frames
+        # *within* each batch and is independent of this.)
+        for b in range(batch_start, mol_num_batches, batch_stride):
             save_templ = os.path.join(
                 training_data_dir,
                 get_output_tag([self.tag, self.name, f"batch_{b}"], placement="before"),
@@ -845,14 +882,18 @@ class SampleCollection:
                     [self.tag, self.name, f"batch_{b}", force_tag], placement="before"
                 ),
             )
-
-            cg_coords.append(np.load(f"{save_templ}cg_coords.npy"))
-            cg_forces.append(np.load(f"{save_templ_forces}delta_forces.npy"))
-
-        cg_coords = np.concatenate(cg_coords)[::stride]
-        cg_forces = np.concatenate(cg_forces)[::stride]
-
-        return cg_coords, cg_forces, cg_embeds
+            coords_path = f"{save_templ}cg_coords.npy"
+            forces_path = f"{save_templ_forces}delta_forces.npy"
+            if not (os.path.isfile(coords_path) and os.path.isfile(forces_path)):
+                warnings.warn(
+                    f"Sample {self.name} is missing batch {b} - this batch will be skipped"
+                )
+                continue
+            # .copy() so the strided slice does not keep the full loaded batch alive
+            yield (
+                np.load(coords_path)[::stride].copy(),
+                np.load(forces_path)[::stride].copy(),
+            )
 
 
 class RawDataset:

@@ -282,7 +282,7 @@ def slice_coord_forces(
     # Original hard coded values
     n_frames = 100  # taking only first 100 frames gives same results in ~1/15th of time
     threshold = 5e-3  # threshold for pairwise constraints
-
+    #print(cg_map.shape)
     config_map = LinearMap(cg_map)
     config_map_matrix = config_map.standard_matrix
     n_sites = coords.shape[1]  # number of atomistic sites
@@ -330,7 +330,7 @@ def slice_coord_forces(
                 frozenset([b1[j], b2[i]]) for i, j in local_constraints
             }
             constraints.update(global_constraints)
-
+    print(len(constraints))
     if isinstance(mapping, str):
         if mapping == "slice_aggregate":
             method = constraint_aware_uni_map

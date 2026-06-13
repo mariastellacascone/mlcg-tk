@@ -80,6 +80,11 @@ def fit_repulsion_from_values(
     values = np.repeat(bin_centers_nz.numpy(), ncounts_nz.int().numpy())
     if cutoff != None:
         values = values[values < cutoff]
-    sigma = torch.tensor(np.percentile(values, percentile))
+    if len(values) == 0:
+        # No data survived the cutoff filter for this pair;
+        # assign an improbable repulsion prior (placeholder sigma ~ 0)
+        sigma = torch.tensor(1e-6)
+    else:
+        sigma = torch.tensor(np.percentile(values, percentile))
     stat = {"sigma": sigma}
     return stat
